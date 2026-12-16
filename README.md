@@ -18,20 +18,36 @@ OpenResty CYOA will also act as a reverse proxy, and can terminate HTTP connecti
 * `X-Forwarded-Groups` - comma-separated list of groups in which the user has [membership](#AuthKeycloakGroupsRoles), 
 * `X-Forwarded-Roles` - comma-separated list of [roles](#AuthKeycloakRBAC) pertaining to the user
 
-OpenResty CYOA can be used with [Docker](https://docs.docker.com/get-docker/)/[Docker Compose](https://docs.docker.com/compose/) or [Podman](https://podman.io/)/[podman-compose](https://github.com/containers/podman-compose). Pre-built container images for AMD64 and ARM64 can be found on GitHub's container registry as [ghcr.io/mmguero/openresty-cyoa](https://github.com/mmguero/openresty-cyoa/pkgs/container/openresty-cyoa).
+Any copies of these headers sent by the client are removed before the authenticated values are set, so the proxied service can trust them as long as it is only reachable through OpenResty CYOA.
+
+OpenResty CYOA can be used with [Docker](https://docs.docker.com/get-docker/)/[Docker Compose](https://docs.docker.com/compose/) or [Podman](https://podman.io/)/[podman-compose](https://github.com/containers/podman-compose). Pre-built container images for AMD64 and ARM64 can be found on GitHub's container registry as [ghcr.io/mmguero/openresty-cyoa](https://github.com/mmguero/openresty-cyoa/pkgs/container/openresty-cyoa). The `latest` tag is a multi-architecture manifest; `latest-amd64` and `latest-arm64` are also published.
 
 ## <a name="GettingStarted"></a>Getting Started
 
 * Review [`docker-compose.yml`](./docker-compose.yml) and make any changes needed for your personal application (e.g., replace the `whoami` service with the service to be proxied behind OpenResty CYOA, configure [labels for Traefik](https://doc.traefik.io/traefik/user-guides/docker-compose/basic-example/), etc.).
 * Copy [`.env.example`](./.env.example) to `.env` and edit any variables needed as described in the comments of that file.
-* Review [`nginx/nginx.conf`](./nginx/nginx.conf) and replace the example `whoami` upstream with your service, set the `location` directives as needed, and make whatever other changes you need.
+* Review [`nginx/nginx.conf`](./nginx/nginx.conf) and replace the example `whoami` upstream with your service, set the `location` directives as needed, and make whatever other changes you need. Read the note above the `server` block before adding locations: a `rewrite ... redirect` or `return` in a location runs before that location's authentication does.
 * Run [`scripts/auth_setup.sh`](scripts/auth_setup.sh) to:
     * specify username/password (only used for HTTP Basic authentication)
     * stub out `nginx/nginx_ldap.conf` for `winldap` or `openldap` (only used for LDAP authentication)
+    * generate `NGINX_SESSION_SECRET` in `.env` if it doesn't have one yet (only used for Keycloak authentication); `.env` is created from `.env.example` if it doesn't exist
     * generate self-signed SSL certificates
 * If using LDAP, edit `nginx/nginx_ldap.conf` as described below to populate the connection details for your LDAP server.
     * Note that as an alternative to the [nginx-auth-ldap](https://github.com/mmguero-dev/nginx-auth-ldap) integration, Keycloak can also be configured to [federate one or more LDAP servers](https://www.keycloak.org/docs/latest/server_admin/index.html#_ldap).
-* If you need to add any trusted CA certificate files that may be required by the LDAP or Keycloak services, place them in the `nginx/ca-trust/` directory.
+* If you need to add any trusted CA certificate files that may be required by the LDAP or Keycloak services, place them in the `nginx/ca-trust/` directory. For Keycloak, these are added to the system CA bundle used to verify Keycloak's certificate when `KEYCLOAK_SSL_VERIFY=true`.
+
+## <a name="SecurityHeaders"></a>Security headers
+
+OpenResty CYOA adds a few response headers to everything it serves (see [`nginx/nginx_security_headers.conf`](./nginx/nginx_security_headers.conf) and [`nginx/nginx_csp_framing.conf`](./nginx/nginx_csp_framing.conf)):
+
+* The `Server` header and NGINX/OpenResty version information are removed.
+* A `Content-Security-Policy` of `frame-ancestors 'self'; base-uri 'self'; form-action 'self'` (plus `X-Frame-Options: SAMEORIGIN` for older browsers) prevents other sites from framing the proxied service. It does not restrict scripts or styles.
+
+If a proxied application submits forms to (or redirects after a form submission to) another origin, add that origin to `NGINX_CSP_FORM_ACTION_EXTRA` in `.env`. Note that `add_header` inside a `location` block discards the headers inherited from the `server` block, so a location that adds its own headers needs to include `nginx_csp_framing.conf` again.
+
+## <a name="Templates"></a>Configuration templates
+
+Files in `nginx/templates/*.conf.template` are rendered into `/etc/nginx/conf.d/` at startup with `envsubst`. Only an explicit list of environment variables is substituted, and values containing quotes, backslashes, `$` or control characters are rejected so they can't inject NGINX configuration. If you add templates of your own, list the additional variables they use in `NGINX_TEMPLATE_VARS_EXTRA` in `.env`. Use `${DOLLAR}` for a literal `$` (e.g., `${DOLLAR}host`).
 
 ## <a name="LDAPConnSec"></a>LDAP Connection Security
 
@@ -57,7 +73,7 @@ In addition to the `NGINX_AUTH_MODE` environment variable being set to `ldap` in
 
 The [nginx-auth-ldap](https://github.com/mmguero-dev/nginx-auth-ldap) module serves as the interface between [OpenResty](https://openresty.org/en/)'s [NGINX](https://nginx.org/) web server and a remote LDAP server. When you run [`scripts/auth_setup.sh`](scripts/auth_setup.sh) for the first time, a sample LDAP configuration file is created at `nginx/nginx_ldap.conf`. This file is bind mounted into the `openresty` container to provide connection information for the LDAP server.
 
-The contents of `nginx_ldap.conf` will vary depending on how the LDAP server is configured. Some of the [avaiable parameters](https://github.com/mmguero-dev/nginx-auth-ldap#available-config-parameters) in that file include:
+The contents of `nginx_ldap.conf` will vary depending on how the LDAP server is configured. Some of the [available parameters](https://github.com/mmguero-dev/nginx-auth-ldap#available-config-parameters) in that file include:
 
 * **`url`** - the `ldap://` or `ldaps://` connection URL for the remote LDAP server, which has the [following syntax](https://www.ietf.org/rfc/rfc2255.txt): `ldap[s]://<hostname>:<port>/<base_dn>?<attributes>?<scope>?<filter>`
 * **`binddn`** and **`binddn_password`** - the account credentials used to query the LDAP directory
@@ -74,7 +90,10 @@ OpenResty CYOA can utilize Keycloak, an identity and access management (IAM) too
 
 This README does not go into the details of the many capabilities Keycloak provides, including [identity providers](https://www.keycloak.org/docs/latest/server_admin/index.html#_identity_broker), [SSO protocols](https://www.keycloak.org/docs/latest/server_admin/index.html#sso-protocols), [federate one or more LDAP or Kerberos servers](https://www.keycloak.org/docs/latest/server_admin/index.html#_user-storage-federation), and more. Refer to the Keycloak [Server Administration Guide](https://www.keycloak.org/docs/latest/server_admin/index.html) for information on these and other topics.
 
-See the comments for the variables beginning with `KEYCLOAK_…` in [`.env.example`](./.env.example) for more information on how to configure OpenResty CYOA to use Keycloak.
+See the comments for the variables beginning with `KEYCLOAK_…` in [`.env.example`](./.env.example) for more information on how to configure OpenResty CYOA to use Keycloak. In particular:
+
+* `KEYCLOAK_SSL_VERIFY` controls whether Keycloak's TLS certificate is verified. Leave it set to `true` unless you have a good reason not to; a warning is logged at startup when it isn't. Certificates from publicly-trusted CAs verify without any extra configuration, and the issuing CA for any other certificate can be placed in `nginx/ca-trust/`.
+* `NGINX_SESSION_SECRET` signs and encrypts the session cookie. It must stay the same across container restarts, otherwise every user is logged out when the container restarts. `scripts/auth_setup.sh` generates one.
 
 ### <a name="AuthKeycloakGroupsRoles"></a>Groups and roles
 
@@ -104,13 +123,15 @@ These environment variables are divided into two sections:
     * `ROLE_READ_WRITE_ACCESS` - Read/write access across all services, excluding some administrator functions
 * Fine-grained roles can be added to `.env` and to `nginx/nginx_envs.conf`
 
-Note that is is **up to you** to implement your services to respect these roles provided by OpenResty CYOA via the `X-Forwarded-Roles` HTTP header. Alternatively, Path-based role-based access controls can be defined in `nginx/lua/nginx_auth_helpers.lua` in the `path_role_envs` function, and the `uri_role_mappings` function can be used to map general access roles to fine-grained roles.
+Note that it is **up to you** to implement your services to respect these roles provided by OpenResty CYOA via the `X-Forwarded-Roles` HTTP header. Alternatively, path-based role-based access controls can be defined in `nginx/lua/nginx_auth_helpers.lua` in the `path_role_envs` table, and the `uri_role_mappings` table can be used to map general access roles to fine-grained roles.
 
-With role-based access control enabled, realm roles must exist that correspond to the names defined by these `ROLE_…` environment variables, and users must be [assigned those realm roles](#AuthKeycloakGroupsRoles) in order to use the features to which they correspond. Users attempting to access features for which they are authorized will be presented with a ["forbidden"](https://en.wikipedia.org/wiki/HTTP_403) error message.
+Before a request URI is matched against those patterns, it is normalized the same way NGINX normalizes it for `location` matching: the query string and fragment are removed, percent-encoding is decoded, repeated slashes are collapsed, and `.` and `..` segments are resolved. It is then **lowercased**, so write every pattern in lowercase. A pattern containing uppercase letters can never match, which would leave the path it was meant to protect unrestricted; a warning is logged at startup if one is found. The regression tests for this normalization are in [`nginx/lua/test_normalize_uri.lua`](./nginx/lua/test_normalize_uri.lua) and can be run with `lua nginx/lua/test_normalize_uri.lua` (Lua 5.1+ or LuaJIT, no NGINX required).
+
+With role-based access control enabled, realm roles must exist that correspond to the names defined by these `ROLE_…` environment variables, and users must be [assigned those realm roles](#AuthKeycloakGroupsRoles) in order to use the features to which they correspond. Users attempting to access features for which they are not authorized will be presented with a ["forbidden"](https://en.wikipedia.org/wiki/HTTP_403) error message.
 
 ### <a name="AuthKeycloakReqGroupsRoles"></a>System-wide required user groups and realm roles
 
-As a simpler alternative to [role-based access control](#AuthRBAC), OpenResty CYOA can be configured to require Keycloak-authenticated users to belong to groups and assigned realm roles, respectively. The values for these groups and/or roles are specified with `NGINX_REQUIRE_GROUP` and `NGINX_REQUIRE_ROLE` in `.env`. An empty value for either of these settings means no restriction of that type is applied. Multiple values may be specified with a comma-separated list. These requirements are cumulative: users must match **all** of the items specified. Note that LDAP authentication can also require group membership, but that is specified in `nginx_ldap.conf` by setting `require group` rather than in `.env`.
+As a simpler alternative to [role-based access control](#AuthKeycloakRBAC), OpenResty CYOA can be configured to require Keycloak-authenticated users to belong to groups and assigned realm roles, respectively. The values for these groups and/or roles are specified with `NGINX_REQUIRE_GROUP` and `NGINX_REQUIRE_ROLE` in `.env`. An empty value for either of these settings means no restriction of that type is applied. Multiple values may be specified with a comma-separated list. These requirements are cumulative: users must match **all** of the items specified. Note that LDAP authentication can also require group membership, but that is specified in `nginx_ldap.conf` by setting `require group` rather than in `.env`.
 
 ### <a name="AuthKeycloakGroupsAndRolesConfig"></a>Configuring Keycloak to pass groups and roles to OpenResty CYOA
 
@@ -126,7 +147,7 @@ To include group information in the Keycloak token for this client, select **Gro
 * **Add to access token**: On
 * **Add to token introspection**: On
 
-To include user realm role information in the Keycloak token for this client, once again click the down arrow on the **Add mapper** button and select **Byte configuration**. Select **User Realm Role** from the **Configure a new mapper** list. The important information to provide for this User Realm Role mapper before clicking **Save** is:
+To include user realm role information in the Keycloak token for this client, once again click the down arrow on the **Add mapper** button and select **By configuration**. Select **User Realm Role** from the **Configure a new mapper** list. The important information to provide for this User Realm Role mapper before clicking **Save** is:
 
 * **Mapper type**: User Realm Role
 * **Name**: *provide any name for this mapper*
@@ -137,7 +158,7 @@ To include user realm role information in the Keycloak token for this client, on
 * **Add to access token**: On
 * **Add to token introspection**: On
 
-Once the mapper(s) have been created, the list of mappers on the **Clients** > **Client details** > **Dedicated scopes** page will look something like this:
+Once the mapper(s) have been created, they will be listed on the **Clients** > **Client details** > **Dedicated scopes** page.
 
 ## Attribution
 

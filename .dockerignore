@@ -6,3 +6,4 @@
 **/htpasswd
 Dockerfile
 nginx/nginx_ldap.conf
+nginx/lua/test_*.lua

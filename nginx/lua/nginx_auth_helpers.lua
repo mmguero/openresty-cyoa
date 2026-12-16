@@ -4,6 +4,12 @@ local cjson = require("cjson.safe")
 
 -- URI -> ENV VARS mapping for RBAC (ordered, specific to general)
 --  (see commented-out examples for usage)
+--
+-- Request URIs are normalized (percent-decoded, dot segments resolved, repeated
+--   slashes collapsed, and LOWERCASED) before they are matched against these
+--   patterns (see normalize_uri_for_rbac below). Write every pattern in lowercase:
+--   a pattern containing uppercase letters can never match, so the path it was
+--   meant to protect would fall through to "no role restrictions."
 local path_role_envs = {
 --    { pattern = "^/foobar/(api/)?sessions?/.+/payload(?:$|[/?])", roles = {
 --        "ROLE_ADMIN",
@@ -30,7 +36,8 @@ local path_role_envs = {
 
 -- Define URI pattern → role mappings (i.e., helps us turn "read_access" into "foobar_read_access")
 --   For some other services you may be able to just define all the roles in that service,
---   but this is a convenient way to avoid duplication.
+--   but this is a convenient way to avoid duplication. The same lowercase rule as
+--   path_role_envs applies to these patterns.
 --  (see commented-out examples for usage)
 local uri_role_mappings = {
 --    ["^/(foobar|quux)"] = {
@@ -49,7 +56,7 @@ local uri_role_mappings = {
 --                                                  "ROLE_FOOBAR_QUUX_READ_ACCESS",
 --                                                  "ROLE_FOOBAR_QUUX_READ_WRITE_ACCESS" } }
 --    },
---    ["^/(dashboards/app/)?(hh-)?download-files"] = {
+--    ["^/(app/)?download-files"] = {
 --        { from = "ROLE_ADMIN", to = "ROLE_DOWNLOAD_FILES" },
 --        { from = "ROLE_READ_ACCESS", to = "ROLE_DOWNLOAD_FILES" },
 --        { from = "ROLE_READ_WRITE_ACCESS", to = "ROLE_DOWNLOAD_FILES" }
@@ -61,13 +68,88 @@ local uri_role_mappings = {
 }
 local role_expansion_map = {}
 
+-- Identity headers this module produces for the upstream. Any client-supplied
+--   copies of these must be removed before the authenticated values are set,
+--   otherwise a client could send its own X-Forwarded-Roles/Groups/User and have
+--   them reach the upstream whenever the authenticated value is empty (or, on any
+--   code path that forgets to set them, unconditionally).
+local identity_headers = {
+    "X-Forwarded-User",
+    "X-Forwarded-Groups",
+    "X-Forwarded-Roles"
+}
+
 -- Helper to safely get non-empty env vars
 function _M.get_environment_variable(name)
     local val = os.getenv(name)
     return (val and val ~= "") and val or nil
 end
 
+-- Normalize a raw request URI for RBAC matching.
+-- Uses request_uri (pre-rewrite) rather than ngx.var.uri (post-rewrite), but
+-- strips the query and fragment, decodes percent-encoding, and resolves path
+-- segments (dropping empty segments, . and ..) to match how nginx's
+-- ngx_http_parse_complex_uri normalizes the URI before location selection.
+-- Without this, an authenticated low-privilege user could reach a
+-- role-restricted location by percent-encoding, slash-doubling, case-varying,
+-- or inserting dot segments into the path, since nginx's location dispatch
+-- normalizes before matching.
+--
+-- The path is cut at the first '?' or '#'. nginx ends the URI at a raw '#'
+-- (fragment) during request-line parsing and routes on the stripped path, so
+-- a '#' left in the string here would make RBAC evaluate a path nginx does not
+-- route on. A percent-encoded %23 is decoded only after this cut, so it stays
+-- a literal character in the path for both nginx and this function, which is
+-- the intended behavior.
+local function normalize_uri_for_rbac(raw_uri)
+    local path = raw_uri:match("^[^?#]+") or ""
+
+    -- Percent-decode BEFORE segment resolution, so encoded traversal sequences
+    -- (e.g. %2e%2e%2f, %2e) can't sneak past undetected.
+    path = ngx.unescape_uri(path)
+
+    -- Resolve path segments the same way nginx's ngx_http_parse_complex_uri
+    -- does before location selection: drop empty segments (repeated slashes),
+    -- skip . segments, and pop on .. segments. Do it with a single pass that
+    -- handles all interactions, including interleaved . and .. segments
+    -- (e.g. /x/./../admin, /a/./b/../../admin).
+    local trailing_slash = path:sub(-1) == "/"
+    local segments = {}
+    for segment in (path .. "/"):gmatch("([^/]*)/") do
+        if segment == ".." then
+            if #segments > 0 then
+                table.remove(segments)
+            end
+        elseif segment ~= "." and segment ~= "" then
+            segments[#segments + 1] = segment
+        end
+    end
+    path = "/" .. table.concat(segments, "/")
+    if trailing_slash and #segments > 0 then
+        path = path .. "/"
+    end
+
+    -- Case-fold: nginx locations can be matched case-insensitively (the `~*`
+    -- modifier), but path_role_envs patterns are matched with case-sensitive
+    -- ngx.re.find (no "i" flag). Lowercasing here keeps matching consistent
+    -- without touching every ngx.re.find/match call site. This is why the
+    -- patterns above must be written in lowercase.
+    path = path:lower()
+
+    return path
+end
+_M._normalize_uri_for_rbac = normalize_uri_for_rbac  -- exported for unit testing only
+_M._path_role_envs = path_role_envs  -- exported for unit testing only
+
+-- Returns true if a regex pattern contains an uppercase letter outside of an
+--   escape sequence (so \S, \W, \D and friends don't count).
+local function pattern_has_uppercase(pattern)
+    return pattern:gsub("\\.", ""):find("%u") ~= nil
+end
+_M._pattern_has_uppercase = pattern_has_uppercase  -- exported for unit testing only
+
 local role_based_access_enabled = false
+local keycloak_ssl_verify = false
 
 function _M.is_role_based_access_enabled()
     return role_based_access_enabled
@@ -82,6 +164,26 @@ function _M.init()
         role_based_access_enabled = false
     end
     ngx.log(ngx.INFO, "RBAC enabled by ROLE_BASED_ACCESS: " .. tostring(role_based_access_enabled))
+
+    -- Determine if ssl_verify is true (for Keycloak connections)
+    local ssl_verify_env_match, err = ngx.re.match(_M.get_environment_variable("KEYCLOAK_SSL_VERIFY"), "^true$", "jo")
+    if ssl_verify_env_match ~= nil then
+        keycloak_ssl_verify = true
+    else
+        keycloak_ssl_verify = false
+    end
+
+    -- Warn about patterns that can never match a normalized (lowercased) URI
+    for _, entry in ipairs(path_role_envs) do
+        if pattern_has_uppercase(entry.pattern) then
+            ngx.log(ngx.WARN, "path_role_envs pattern contains uppercase letters and will never match a normalized URI: " .. entry.pattern)
+        end
+    end
+    for pattern, _ in pairs(uri_role_mappings) do
+        if pattern_has_uppercase(pattern) then
+            ngx.log(ngx.WARN, "uri_role_mappings pattern contains uppercase letters and will never match a normalized URI: " .. pattern)
+        end
+    end
 
     -- Build the role expansion map dynamically from environment variables
     for pattern, mappings in pairs(uri_role_mappings) do
@@ -110,7 +212,17 @@ function _M.init()
     ngx.log(ngx.INFO, "Initialized role expansion map: " .. cjson.encode(role_expansion_map))
 end
 
+-- Remove any client-supplied identity headers from the request.
+function _M.clear_identity_headers()
+    for _, header in ipairs(identity_headers) do
+        ngx.req.clear_header(header)
+    end
+end
+
 function _M.set_headers(username, token, groups, roles)
+    -- start from a clean slate so nothing the client sent survives
+    _M.clear_identity_headers()
+
     if username ~= nil and username ~= '' then
         ngx.req.set_header("X-Forwarded-User", username)
     end
@@ -128,7 +240,7 @@ function _M.set_headers(username, token, groups, roles)
                 role_set[role] = true
             end
             -- Apply role expansion logic based on current request URI
-            local request_uri = ngx.var.request_uri:match("^[^?]+") or ""
+            local request_uri = normalize_uri_for_rbac(ngx.var.request_uri)
             for pattern, expansion in pairs(role_expansion_map) do
                 local m, err = ngx.re.match(request_uri, pattern)
                 if m then
@@ -146,11 +258,9 @@ function _M.set_headers(username, token, groups, roles)
             for r, _ in pairs(role_set) do
                 table.insert(final_roles, r)
             end
-            ngx.log(ngx.DEBUG, "Final rules for user " .. username .. " (" .. request_uri .. ": " .. cjson.encode(final_roles))
+            ngx.log(ngx.DEBUG, "Final rules for user " .. tostring(username) .. " (" .. request_uri .. "): " .. cjson.encode(final_roles))
             -- Set the header with the final expanded roles
             ngx.req.set_header("X-Forwarded-Roles", table.concat(final_roles, ","))
-        else
-            ngx.req.clear_header("X-Forwarded-Roles")
         end
     else
         local role_admin_env = _M.get_environment_variable("ROLE_ADMIN")
@@ -158,44 +268,49 @@ function _M.set_headers(username, token, groups, roles)
     end
 end
 
+-- Exchange a refresh token for a new access token. On success, returns the new
+--   access token (and stores any rotated refresh token in the REFRESH_TOKEN cookie);
+--   otherwise returns nil. The caller is responsible for validating the returned
+--   access token (introspection, group/role requirements, RBAC) and for setting
+--   the upstream identity headers with set_headers; a successful refresh by itself
+--   authorizes nothing.
 function _M.refresh_token(httpc, token_url, client_id, client_secret, refresh_token)
-    local result = false
-
-    if refresh_token then
-        local res, err = httpc:request_uri(token_url, {
-            method = "POST",
-            body = ngx.encode_args({
-                grant_type = "refresh_token",
-                client_id = client_id,
-                client_secret = client_secret,
-                refresh_token = refresh_token
-            }),
-            headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
-            ssl_verify = false
-        })
-        httpc:set_keepalive(60000, 10)
-
-        if res then
-            local token_response = cjson.decode(res.body)
-            if token_response and token_response.access_token then
-                ngx.log(ngx.INFO, "Access token refreshed, request allowed")
-                ngx.req.set_header("Authorization", "Bearer " .. token_response.access_token)
-                -- Store new refresh token (if provided)
-                if token_response.refresh_token then
-                    ngx.header["Set-Cookie"] = "REFRESH_TOKEN=" .. ngx.escape_uri(token_response.refresh_token) .. "; Path=/; HttpOnly; Secure"
-                else
-                    ngx.log(ngx.WARN, "No new refresh token received from provider")
-                end
-                result = true
-            else
-                ngx.log(ngx.WARN, "Access token refresh failed, falling back to Basic Auth")
-            end
-        else
-            ngx.log(ngx.ERR, "Error refreshing access token: ", err or "unknown error")
-        end
+    if not refresh_token then
+        return nil
     end
 
-    return result
+    local res, err = httpc:request_uri(token_url, {
+        method = "POST",
+        body = ngx.encode_args({
+            grant_type = "refresh_token",
+            client_id = client_id,
+            client_secret = client_secret,
+            refresh_token = refresh_token
+        }),
+        headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
+        ssl_verify = keycloak_ssl_verify
+    })
+    httpc:set_keepalive(60000, 10)
+
+    if not res then
+        ngx.log(ngx.ERR, "Error refreshing access token: ", err or "unknown error")
+        return nil
+    end
+
+    local token_response = cjson.decode(res.body)
+    if not token_response or not token_response.access_token then
+        ngx.log(ngx.WARN, "Access token refresh failed, falling back to Basic Auth")
+        return nil
+    end
+
+    ngx.log(ngx.INFO, "Access token refreshed")
+    -- Store new refresh token (if provided)
+    if token_response.refresh_token then
+        ngx.header["Set-Cookie"] = "REFRESH_TOKEN=" .. ngx.escape_uri(token_response.refresh_token) .. "; Path=/; HttpOnly; Secure"
+    else
+        ngx.log(ngx.WARN, "No new refresh token received from provider")
+    end
+    return token_response.access_token
 end
 
 function _M.introspect_token(httpc, introspect_url, access_token, client_id, client_secret)
@@ -207,7 +322,7 @@ function _M.introspect_token(httpc, introspect_url, access_token, client_id, cli
             client_secret = client_secret
         }),
         headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
-        ssl_verify = false
+        ssl_verify = keycloak_ssl_verify
     })
     httpc:set_keepalive(60000, 10)
     if not res then
@@ -289,8 +404,9 @@ function _M.check_rbac(token_data)
         return ngx.HTTP_OK
     end
 
-    -- URI -> ENV VARS mapping
-    local uri = ngx.var.request_uri:match("^[^?]+") or ""
+    -- Normalize request_uri for RBAC matching: use the pre-rewrite path but
+    -- collapse traversal sequences so that patterns like /x/../admin/ cannot bypass role checks.
+    local uri = normalize_uri_for_rbac(ngx.var.request_uri)
     local username = token_data.preferred_username or ""
     local roles = (token_data.realm_access and token_data.realm_access.roles) or {}
 

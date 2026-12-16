@@ -30,12 +30,13 @@ while true; do
     [ "$PASSWORD" = "$PASSWORD_CONFIRM" ] && break
     echo "Passwords do not match"
 done
-PASSWORD_ENCRYPTED="$(echo $PASSWORD | openssl passwd -1 -stdin)"
 
 pushd ./nginx/ >/dev/null 2>&1
-# create or update the htpasswd file
+# create or update the htpasswd file (password is read from stdin with -i so it
+#   doesn't show up in the process list the way it would with -b)
 [[ ! -f ./htpasswd ]] && HTPASSWD_CREATE_FLAG="-c" || HTPASSWD_CREATE_FLAG=""
-htpasswd -b $HTPASSWD_CREATE_FLAG -B ./htpasswd "$USERNAME" "$PASSWORD" >/dev/null 2>&1
+printf '%s' "$PASSWORD" | htpasswd -i $HTPASSWD_CREATE_FLAG -B ./htpasswd "$USERNAME" >/dev/null 2>&1
+unset PASSWORD PASSWORD_CONFIRM
 
 echo ""
 LDAP_DEFAULT_SERVER_TYPE=${LDAP_SERVER_TYPE:-""}
@@ -79,6 +80,29 @@ auth_ldap_cache_size 1000;
 EOF
 
 popd >/dev/null 2>&1
+
+# generate a stable session secret for Keycloak (OIDC) sessions if .env doesn't have one;
+#   without it, sessions are invalidated every time the container restarts
+ENV_FILE=./.env
+if [[ ! -f "$ENV_FILE" ]] && [[ -f ./.env.example ]]; then
+  cp ./.env.example "$ENV_FILE"
+  echo ""
+  echo "Created .env from .env.example; review it before starting the container"
+fi
+if [[ -f "$ENV_FILE" ]]; then
+  chmod 600 "$ENV_FILE" || true
+  if ! grep -qE '^NGINX_SESSION_SECRET=.+' "$ENV_FILE"; then
+    SESSION_SECRET="$(openssl rand -hex 32)"
+    if grep -qE '^NGINX_SESSION_SECRET=' "$ENV_FILE"; then
+      sed -i.bak "s/^NGINX_SESSION_SECRET=.*/NGINX_SESSION_SECRET=${SESSION_SECRET}/" "$ENV_FILE" && rm -f "${ENV_FILE}.bak"
+    else
+      echo "NGINX_SESSION_SECRET=${SESSION_SECRET}" >> "$ENV_FILE"
+    fi
+    unset SESSION_SECRET
+    echo ""
+    echo "Generated NGINX_SESSION_SECRET in .env"
+  fi
+fi
 
 unset CONFIRMATION
 echo ""
