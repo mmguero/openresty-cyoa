@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# check=skip=SecretsUsedInArgOrEnv
 
 # obtain openresty source code bundle from download site or Git
 FROM alpine:3.25 AS getresty
@@ -41,8 +42,8 @@ LABEL org.opencontainers.image.source='https://github.com/mmguero/openresty-cyoa
 LABEL org.opencontainers.image.title='ghcr.io/mmguero/openresty-cyoa'
 LABEL org.opencontainers.image.description='Dockerized OpenResty with basic, LDAP, and Keycloak Authentication'
 
-ARG DEFAULT_UID=101
-ARG DEFAULT_GID=101
+ARG DEFAULT_UID=1000
+ARG DEFAULT_GID=1000
 ENV DEFAULT_UID=$DEFAULT_UID
 ENV DEFAULT_GID=$DEFAULT_GID
 ENV PUSER="nginx"
